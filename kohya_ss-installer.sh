@@ -1,67 +1,45 @@
 #!/bin/bash
+set -euo pipefail
 
-# Update the package repository
-sudo apt update
+kohya_url=https://github.com/bmaltais/kohya_ss.git
+kohya_revision=45088f04af78e11cec5407ff4652ea3ed2c14422
+uv_version=0.13.12
 
-# Add deadsnakes PPA for installing Python 3.10
-sudo apt install -y software-properties-common
-sudo add-apt-repository -y ppa:deadsnakes/ppa
-sudo apt update
+work_dir="$(pwd -P)"
+kohya_dir="$work_dir/kohya_ss"
+launcher="$work_dir/kohya_launcher.sh"
 
-# Install required packages
-sudo apt install -y python3.10 python3.10-tk python3.10-distutils python3.10-dev firefox git chromium-browser
-
-# Set Python 3.10 as the default Python interpreter
-sudo update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.10 1
-
-# Update pip
-curl -sS https://bootstrap.pypa.io/get-pip.py | python3.10
-
-# Add the pip script location to PATH
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
-source ~/.bashrc
-export PATH="$HOME/.local/bin:$PATH"
-
-# Clone the repository
-git clone https://github.com/bmaltais/kohya_ss.git
-
-# Install dependencies
-cd kohya_ss
-python3.10 -m pip install torch torchvision torchaudio --extra-index-url https://download.pytorch.org/whl/cu116
-python3.10 -m pip install --use-pep517 --upgrade -r requirements.txt
-python3.10 -m pip install xformers
-
-# Check if the system has an NVIDIA A5000 GPU
-if nvidia-smi --query-gpu=name --format=csv,noheader | grep -q "A5000"; then
-  echo "NVIDIA A5000 GPU detected. Applying necessary fixes."
-
-  # Install libjpeg and libpng
-  sudo apt-get install -y libjpeg-dev libpng-dev
-
-  # Reinstall torchvision
-  python3.10 -m pip install --no-cache-dir --force-reinstall torchvision
-  python3.10 -m pip install xformers
-
-  # Adjust TensorFlow, CUDA, and cuDNN installation if needed
+if [[ ! -e "$kohya_dir" ]]; then
+  git clone --no-checkout "$kohya_url" "$kohya_dir"
+  git -C "$kohya_dir" checkout --detach "$kohya_revision"
+elif [[ "$(git -C "$kohya_dir" rev-parse --show-toplevel 2>/dev/null)" != "$kohya_dir" ||
+        "$(git -C "$kohya_dir" rev-parse HEAD 2>/dev/null)" != "$kohya_revision" ]]; then
+  printf 'Existing Kohya checkout at %s. Run this installer from a new directory to keep it intact.\n' "$kohya_dir" >&2
+  exit 1
 fi
 
-# Create a launcher script for the app
-launcher_script="../kohya_launcher.sh"
-echo "#!/bin/bash" > $launcher_script
-echo "cd $(pwd)" >> $launcher_script
-echo "python3.10 kohya_gui.py" >> $launcher_script
-chmod +x $launcher_script
+git -C "$kohya_dir" submodule update --init --recursive
 
-# Uninstall the system psutil package
-sudo apt remove -y python3-psutil
+# Install the locked dependencies in Kohya's own environment.
+temp_dir="$(mktemp -d "$work_dir/.kohya-install.XXXXXX")"
+trap 'rm -rf -- "$temp_dir"' EXIT
+curl -fsSL "https://astral.sh/uv/$uv_version/install.sh" -o "$temp_dir/install-uv.sh"
+UV_UNMANAGED_INSTALL="$temp_dir/bin" sh "$temp_dir/install-uv.sh"
 
-# Install the psutil package for the local Python environment
-python3.10 -m pip install --upgrade psutil
+cd "$kohya_dir"
+gui_python="$kohya_dir/.venv/bin/python"
+UV_PROJECT_ENVIRONMENT="$kohya_dir/.venv" \
+  "$temp_dir/bin/uv" sync --locked --no-dev --python 3.11
+"$gui_python" -c 'import gradio; print("Gradio", gradio.__version__)'
 
-# Print a message to the user indicating the installation is complete
-echo "Kohya SS has been installed. To launch the app, close this window and open terminal then run accelerate config."
-echo "Accelerate config answers: this machine, no distributed training, NO, NO, NO, all, fp16."
-echo "Then run app using kohya_launcher.sh script."
+# The launcher uses the same interpreter that passed the import check.
+{
+  printf '#!/bin/bash\nset -e\n'
+  printf 'cd -- %q\n' "$kohya_dir"
+  printf 'exec %q kohya_gui.py --noverify "$@"\n' "$gui_python"
+} > "$temp_dir/kohya_launcher.sh"
+chmod +x "$temp_dir/kohya_launcher.sh"
+mv -f -- "$temp_dir/kohya_launcher.sh" "$launcher"
 
-# Exit the script
-exit 0
+printf 'Kohya SS has been installed. Launch it with %s\n' "$launcher"
+printf 'To configure Accelerate for training, run %q config\n' "$kohya_dir/.venv/bin/accelerate"
